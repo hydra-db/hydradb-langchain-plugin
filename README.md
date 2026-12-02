@@ -1,19 +1,18 @@
 # langchain-hydradb
 
 HydraDB integration for [LangChain](https://langchain.com): give your chains and
-agents persistent, cross-session memory and retrieval powered by
-[HydraDB](https://hydradb.com).
+agents persistent memory and retrieval powered by [HydraDB](https://hydradb.com).
 
 ## Install
 
 ```bash
-pip install langchain-hydradb   # once published; for local dev: pip install -e .
+pip install langchain-hydradb
 ```
 
 ## Prerequisites
 
 - Python >= 3.9
-- A HydraDB account: API key + tenant ID ([hydradb.com](https://hydradb.com))
+- A HydraDB API key and a database ID ([hydradb.com](https://hydradb.com))
 - `langchain-core >= 0.3`
 
 ## Quick start
@@ -21,21 +20,76 @@ pip install langchain-hydradb   # once published; for local dev: pip install -e 
 ```python
 from langchain_hydradb import HydraDBClient, HydraDBRetriever
 
-client = HydraDBClient(api_key="sk_live_...", tenant_id="your-tenant")
+client = HydraDBClient(api_key="sk_live_...", database="your-database")
+
+# Store a note as knowledge. Ingestion is asynchronous: the note is searchable
+# after HydraDB indexes it, usually within seconds.
+client.add_text("We deploy on Fridays only.", title="deploy-policy")
 
 # Use HydraDB as a retriever in any chain
-retriever = HydraDBRetriever(client=client, kind="both", max_results=6)
-docs = retriever.invoke("what did we decide about auth?")
-
-# Write durable memory
-client.add_text("We deploy on Fridays only.", infer=True)
+retriever = HydraDBRetriever(client=client, kind="knowledge", max_results=6)
+docs = retriever.invoke("when do we deploy?")
+print(docs[0].page_content)  # "We deploy on Fridays only."
 ```
 
-### As chat memory
+`database` was called `tenant_id` before 0.2.0, and `collection` was called
+`sub_tenant_id`. The old names still work.
+
+## Chat history
+
+`HydraDBChatMessageHistory` stores each message as one HydraDB memory, tagged
+with its `session_id`. A history only reads the messages of its own session.
+
+```python
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_hydradb import HydraDBChatMessageHistory
+
+history = HydraDBChatMessageHistory(client, session_id="user-42:chat-7")
+history.add_messages([HumanMessage("My favourite colour is teal"), AIMessage("Noted.")])
+
+# Later (after indexing), in any process:
+history.messages   # [HumanMessage("My favourite colour is teal"), AIMessage("Noted.")]
+history.clear()    # deletes the stored messages of this session
+```
+
+How it works:
+
+- Each message is stored with `additional_metadata = {"session_id", "role", "seq"}`.
+- `messages` sends `/query` with
+  `metadata_filters = {"additional_metadata": {"session_id": ...}}`, so the API
+  returns only this session. The client checks the `session_id` of each row again
+  and drops any row from another session.
+- `messages` returns up to `max_results` (default 20) messages of the
+  session, oldest first. HydraDB ranks recent messages first. It is not a full
+  transcript.
+- Only text content is stored.
+- `infer=False` (the default) stores each message as written. With `infer=True`
+  HydraDB stores the facts it extracts from each message.
+- `clear()` deletes every message that HydraDB has indexed for the session. It
+  checks the `session_id` of each row before it deletes it. A message written in
+  the last few seconds can still be queued, and is then not deleted.
+- `session_id` is a scope, not a security boundary. Anyone with the API key can
+  read any session. A `HydraDBRetriever` with `kind="memory"` or `"both"` on
+  the same database and collection returns chat messages of every session. If
+  end users must never share a query, give each user their own `collection`
+  (or database).
+
+### With LangChain 1.x
+
+LangChain 1.x deprecates `RunnableWithMessageHistory`. You can call the history
+directly around your model or agent:
+
+```python
+history = HydraDBChatMessageHistory(client, session_id=session_id)
+reply = model.invoke([*history.messages, HumanMessage(user_input)])
+history.add_messages([HumanMessage(user_input), reply])
+```
+
+`RunnableWithMessageHistory` still works with this class on LangChain 0.3 and
+1.x, but 1.x prints a `LangChainDeprecationWarning`:
 
 ```python
 from langchain_core.runnables.history import RunnableWithMessageHistory
-from langchain_hydradb import HydraDBChatMessageHistory
 
 chain_with_memory = RunnableWithMessageHistory(
     chain,
@@ -49,18 +103,51 @@ chain_with_memory = RunnableWithMessageHistory(
 
 | Class | Role |
 |---|---|
-| `HydraDBClient` | Thin HTTP client, public API only (`POST /query`, `POST /context/ingest`, `DELETE /context`) |
-| `HydraDBRetriever` | `BaseRetriever` over memory, knowledge, or both |
-| `HydraDBChatMessageHistory` | `BaseChatMessageHistory` that persists + recalls turns |
+| `HydraDBClient` | Thin HTTP client for the public v2 API: `POST /query`, `POST /context/ingest`, `POST /context/list`, `DELETE /context` |
+| `HydraDBRetriever` | `BaseRetriever` over knowledge, memory, or both |
+| `HydraDBChatMessageHistory` | `BaseChatMessageHistory` scoped to `session_id`, stored as memories |
+
+### Client methods
+
+| Method | What it does |
+|---|---|
+| `query(query, kind="knowledge", ..., metadata_filters=None)` | Recall. `kind` is `"knowledge"`, `"memory"` or `"all"`. Returns `HydraChunk` objects with plain `text`. |
+| `add_text(text, title=None, metadata=None, source_id=None, additional_metadata=None)` | Stores text as a knowledge document (a `.txt` file in `documents`). |
+| `add_memory(text=None, *, user_assistant_pairs=None, infer=True, ...)` | Stores one memory. |
+| `add_memories(items)` | Stores many memory items in one request. |
+| `add_conversation(user, assistant, infer=True)` | Stores one user/assistant turn as a memory. |
+| `add_knowledge(items)` | Stores app-source items (`app_knowledge`). The API accepts this field, but it is not in the v2 OpenAPI spec. Use `add_text` for plain text. |
+| `list_context(kind="knowledge", filters=None)`, `list_ids(...)` | Return the stored rows (or their ids) that match `filters` exactly. |
+| `delete(ids, kind="knowledge")` | Deletes context by id. |
+
+### Retriever
+
+- `kind="knowledge"` (default), `"memory"`, or `"both"` (one query over both
+  stores, API `type="all"`).
+- Each document's `metadata["source"]` is `"knowledge"` or `"memory"`, and
+  `metadata["score"]` is the relevance score when the API returns one.
+- `metadata_filters` is passed to `/query` as is.
 
 ## Notes
 
-- **Public API only.** Writes use the public knowledge path (`app_knowledge` via
-  `/context/ingest`); the memory-family write route is not publicly exposed, so
-  `add_text`/`add_conversation` store as knowledge. Recall `kind` may still be
-  `"memory"`, `"knowledge"`, or `"both"` - default is `"knowledge"`.
-- Ingestion is asynchronous; recall a source only after it finishes indexing.
-- The client depends only on `requests`; no HydraDB SDK required.
+- Recall returns the stored text only. When HydraDB adds graph context to a
+  chunk, the text ends with `Extra context: ...`.
+- All request failures raise `HydraDBError`: network errors, HTTP errors and API
+  error envelopes. The client does not retry. Retry on `HydraDBError` in your
+  code if you need it.
+- The client depends only on `requests`; no HydraDB SDK is required.
+
+## Changes in 0.2.0
+
+- Chat history is scoped to `session_id` (it was not; see
+  [issue 2](https://github.com/hydra-db/hydradb-langchain-plugin/issues/2)).
+  History written by 0.1.x has no session tag, so 0.2.0 does not read it.
+- Recall returns the text, not the stored JSON envelope.
+- `add_text` uploads a text document; `add_conversation` stores a memory.
+- `query()` defaults to `kind="knowledge"`. `kind="both"` sends one query.
+- A relevance score of `0.0` is kept
+  ([issue 1](https://github.com/hydra-db/hydradb-langchain-plugin/issues/1)).
+- Requests use `database`/`collection`; network errors raise `HydraDBError`.
 
 ## Test
 
@@ -68,6 +155,13 @@ chain_with_memory = RunnableWithMessageHistory(
 pip install -e ".[test]"
 pytest
 ```
+
+## Release
+
+Push a tag `v<version>` that matches `version` in `pyproject.toml`. The
+`Publish to PyPI` workflow runs the tests, builds the package, runs
+`twine check`, and uploads it with the `PYPI_TOKEN` secret. It stops if the
+secret is missing or the version is already on PyPI.
 
 ## License
 

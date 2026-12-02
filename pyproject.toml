@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langchain-hydradb"
-version = "0.1.0"
+version = "0.2.0"
 description = "HydraDB integration for LangChain: persistent memory and retrieval."
 readme = "README.md"
 license = "Apache-2.0"
@@ -28,8 +28,9 @@ test = ["pytest>=7", "responses>=0.24"]
 
 [project.urls]
 Homepage = "https://hydradb.com"
-Documentation = "https://docs.hydradb.com/"
-Repository = "https://github.com/hydra-db/hydradb-langchain"
+Documentation = "https://docs.hydradb.com/plugins/langchain"
+Repository = "https://github.com/hydra-db/hydradb-langchain-plugin"
+Issues = "https://github.com/hydra-db/hydradb-langchain-plugin/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["langchain_hydradb"]
