@@ -132,8 +132,9 @@ chain_with_memory = RunnableWithMessageHistory(
 
 - Recall returns the stored text only. When HydraDB adds graph context to a
   chunk, the text ends with `Extra context: ...`.
-- All request failures raise `HydraDBError`: network errors, HTTP errors and API
-  error envelopes. The client does not retry. Retry on `HydraDBError` in your
+- All request failures raise `HydraDBError`: network errors, HTTP errors, API
+  error envelopes, and an ingest that rejects one or more items (the other items
+  stay queued). The client does not retry. Retry on `HydraDBError` in your
   code if you need it.
 - The client depends only on `requests`; no HydraDB SDK is required.
 

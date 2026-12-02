@@ -367,3 +367,62 @@ def test_list_content_without_text_is_kept():
 
     assert _content_str(HumanMessage(content=[{"type": "text", "text": "hi"}, {"type": "image_url"}])) == "hi"
     assert "image_url" in _content_str(HumanMessage(content=[{"type": "image_url", "image_url": {"url": "x"}}]))
+
+
+# --- bot review round 1: rejected writes, literal JSON, kind="both" ------------
+
+
+def test_history_raises_when_ingest_rejects_a_message():
+    """An accepted request can still report failed items; never drop them silently."""
+    with responses.RequestsMock() as rsps:
+        rsps.add(
+            responses.POST,
+            f"{BASE}/context/ingest",
+            json={
+                "success": True,
+                "data": {
+                    "success_count": 1,
+                    "failed_count": 1,
+                    "results": [
+                        {"id": "lc-1", "status": "queued", "error": None},
+                        {"id": "lc-2", "status": "failed", "error": "too large", "error_code": "INVALID_INPUT"},
+                    ],
+                },
+            },
+        )
+        with pytest.raises(HydraDBError, match="lc-2"):
+            HydraDBChatMessageHistory(_client(), session_id="a").add_messages(
+                [HumanMessage("one"), HumanMessage("two")]
+            )
+
+
+@responses.activate
+def test_add_text_raises_when_ingest_reports_a_failure():
+    responses.add(
+        responses.POST,
+        f"{BASE}/context/ingest",
+        json={"success": True, "data": {"success_count": 0, "failed_count": 1, "results": []}},
+    )
+    with pytest.raises(HydraDBError):
+        _client().add_text("hello")
+
+
+def test_history_keeps_literal_json_messages(server):
+    """Memories come back verbatim; a message that is JSON must not be unwrapped or dropped."""
+    history = HydraDBChatMessageHistory(_client(), session_id="s1")
+    literal = ['{"acl_enabled":false,"reason":"draft"}', '{"text":"inner","note":"outer"}']
+    history.add_messages([HumanMessage(literal[0]), AIMessage(literal[1])])
+    assert [m.content for m in history.messages] == literal
+
+
+def test_literal_json_with_acl_key_is_not_an_envelope():
+    """Only a source record (content or fields) with acl_* keys is internal."""
+    assert _extract_text('{"acl_enabled":false,"reason":"draft"}') == '{"acl_enabled":false,"reason":"draft"}'
+    assert _to_chunk({"chunk_content": '{"text":"x","n":1}', "source_type": "memory"}).text == '{"text":"x","n":1}'
+
+
+@responses.activate
+def test_client_query_maps_both_to_all():
+    responses.add(responses.POST, f"{BASE}/query", json={"success": True, "data": {"chunks": []}})
+    _client().query("q", kind="both")
+    assert json.loads(responses.calls[0].request.body)["type"] == "all"

@@ -129,6 +129,25 @@ class HydraDBClient:
             )
         return body.get("data") or {}
 
+    def _ingest(self, files: Any) -> dict[str, Any]:
+        """POST /context/ingest and raise if the ack reports a failed item.
+
+        An accepted request can still reject single items (``failed_count``,
+        ``results[].error``). Items that were queued stay queued; nothing is
+        retried.
+        """
+        data = self._request("POST", "/context/ingest", files=files)
+        failed = [
+            r for r in data.get("results") or [] if r.get("error") or r.get("error_code")
+        ]
+        if failed or int(data.get("failed_count") or 0) > 0:
+            detail = [f"{r.get('id')}: {r.get('error') or r.get('error_code')}" for r in failed]
+            raise HydraDBError(
+                f"ingest rejected {max(len(failed), int(data.get('failed_count') or 0))} "
+                f"item(s), {int(data.get('success_count') or 0)} queued: {detail[:10]}"
+            )
+        return data
+
     # --- recall ---------------------------------------------------------------
 
     def query(
@@ -142,7 +161,8 @@ class HydraDBClient:
         graph_context: bool = True,
         metadata_filters: dict[str, Any] | None = None,
     ) -> list[HydraChunk]:
-        """Hybrid recall. ``kind`` is ``"knowledge"``, ``"memory"`` or ``"all"``.
+        """Hybrid recall. ``kind`` is ``"knowledge"``, ``"memory"`` or ``"all"``
+        (``"both"`` is the 0.1.x name for ``"all"``).
 
         ``metadata_filters`` is sent as-is, for example
         ``{"additional_metadata": {"session_id": "abc"}}``.
@@ -150,7 +170,7 @@ class HydraDBClient:
         payload: dict[str, Any] = {
             **self._scope(),
             "query": query,
-            "type": kind,
+            "type": "all" if kind == "both" else kind,
             "mode": mode,
             "max_results": max_results,
             "alpha": alpha,
@@ -176,7 +196,7 @@ class HydraDBClient:
         fields = {k: (None, v) for k, v in self._scope().items()}
         fields["type"] = (None, "knowledge")
         fields["app_knowledge"] = (None, json.dumps(list(items)))
-        return self._request("POST", "/context/ingest", files=fields)
+        return self._ingest(fields)
 
     def add_text(
         self,
@@ -212,7 +232,7 @@ class HydraDBClient:
             ("documents", (filename, text.encode("utf-8"), "text/plain")),
             ("document_metadata", (None, json.dumps([item]))),
         ]
-        return self._request("POST", "/context/ingest", files=files)
+        return self._ingest(files)
 
     def add_memories(self, items: Iterable[dict[str, Any]]) -> dict[str, Any]:
         """Ingest memory items (``memories``, ``type=memory``) in one request.
@@ -223,7 +243,7 @@ class HydraDBClient:
         fields = {k: (None, v) for k, v in self._scope().items()}
         fields["type"] = (None, "memory")
         fields["memories"] = (None, json.dumps(list(items)))
-        return self._request("POST", "/context/ingest", files=fields)
+        return self._ingest(fields)
 
     def add_memory(
         self,
@@ -347,13 +367,19 @@ def _to_chunk(raw: dict[str, Any]) -> HydraChunk:
 
     ``chunk_content`` can be the stored source envelope (with internal fields
     such as ``acl_admission_id``) followed by graph enrichment. Recall must
-    yield the prose, never the envelope.
+    yield the prose, never the envelope. Memory chunks come back as the text
+    that was stored, so they are returned as-is: a message that is JSON stays
+    JSON.
     """
     raw_text = raw.get("chunk_content")
     if raw_text is None:
         raw_text = raw.get("text") or raw.get("content") or ""
+    if raw.get("source_type") == "memory" and isinstance(raw_text, str):
+        text = raw_text
+    else:
+        text = _extract_text(raw_text)
     return HydraChunk(
-        text=_extract_text(raw_text),
+        text=text,
         score=_first_present(raw, "relevancy_score", "score", "relevance_score"),
         source_title=raw.get("source_title") or raw.get("title") or "",
         id=raw.get("chunk_uuid") or raw.get("id") or "",
@@ -396,7 +422,15 @@ def _extract_text(value: Any) -> str:
 
 
 def _is_internal_envelope(obj: Any) -> bool:
-    return isinstance(obj, dict) and any(str(k).startswith("acl_") for k in obj)
+    """A stored source record: ``content`` or ``fields`` plus ``acl_*`` keys.
+
+    Literal JSON such as ``{"acl_enabled": false}`` is not a source record.
+    """
+    return (
+        isinstance(obj, dict)
+        and ("content" in obj or "fields" in obj)
+        and any(str(k).startswith("acl_") for k in obj)
+    )
 
 
 def _prose_from_envelope(obj: Any) -> str | None:
