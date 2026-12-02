@@ -20,11 +20,10 @@ classifiers = [
 ]
 dependencies = [
   "langchain-core>=0.3.0",
-  "requests>=2.28",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=7", "responses>=0.24"]
+test = ["pytest>=7", "pytest-httpserver>=1.1"]
 
 [project.urls]
 Homepage = "https://hydradb.com"

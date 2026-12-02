@@ -10,6 +10,16 @@ agents persistent, cross-session memory and retrieval powered by
 pip install langchain-hydradb   # once published; for local dev: pip install -e .
 ```
 
+Install Node.js 22 or later, then install the pinned TypeScript SDK once per user.
+The three Python integrations can share this SDK install:
+
+```bash
+npm install --prefix "$HOME/.hydradb/python-plugins" --save-exact @hydradb/sdk@2.1.8
+```
+
+Version 2.1.8 keeps support for the split-layout `app_knowledge` ingest field.
+The Python client uses Node to run the SDK; it does not download dependencies at runtime.
+
 ## Prerequisites
 
 - Python >= 3.9
@@ -49,7 +59,7 @@ chain_with_memory = RunnableWithMessageHistory(
 
 | Class | Role |
 |---|---|
-| `HydraDBClient` | Thin HTTP client, public API only (`POST /query`, `POST /context/ingest`, `DELETE /context`) |
+| `HydraDBClient` | Python adapter for query, ingest, and delete via the HydraDB TypeScript SDK |
 | `HydraDBRetriever` | `BaseRetriever` over memory, knowledge, or both |
 | `HydraDBChatMessageHistory` | `BaseChatMessageHistory` that persists + recalls turns |
 
@@ -60,9 +70,11 @@ chain_with_memory = RunnableWithMessageHistory(
   `add_text`/`add_conversation` store as knowledge. Recall `kind` may still be
   `"memory"`, `"knowledge"`, or `"both"` - default is `"knowledge"`.
 - Ingestion is asynchronous; recall a source only after it finishes indexing.
-- The client depends only on `requests`; no HydraDB SDK required.
+- The client no longer takes a `requests.Session`; `base_url` and `timeout` still work.
 
 ## Test
+
+Install the SDK as described above before running the loopback tests.
 
 ```bash
 pip install -e ".[test]"
