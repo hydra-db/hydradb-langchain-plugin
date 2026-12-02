@@ -132,10 +132,14 @@ chain_with_memory = RunnableWithMessageHistory(
 
 - Recall returns the stored text only. When HydraDB adds graph context to a
   chunk, the text ends with `Extra context: ...`.
-- All request failures raise `HydraDBError`: network errors, HTTP errors, API
-  error envelopes, and an ingest that rejects one or more items (the other items
-  stay queued). The client does not retry. Retry on `HydraDBError` in your
+- All request failures raise `HydraDBError`: network errors, HTTP errors and API
+  error envelopes. The client does not retry. Retry on `HydraDBError` in your
   code if you need it.
+- An ingest that HydraDB accepts but where it rejects one or more items raises
+  `HydraDBIngestError` (a `HydraDBError`). The other items are queued, so do not
+  resend the whole batch (for example a chat history `add_messages` call): that
+  stores the queued messages twice. `err.ack["results"]` has one entry per item,
+  in request order, and `err.failed_ids` lists the rejected ids.
 - The client depends only on `requests`; no HydraDB SDK is required.
 
 ## Changes in 0.2.0

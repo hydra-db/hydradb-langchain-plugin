@@ -2,7 +2,7 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
-from .client import HydraChunk, HydraDBClient, HydraDBError
+from .client import HydraChunk, HydraDBClient, HydraDBError, HydraDBIngestError
 from .memory import HydraDBChatMessageHistory
 from .retriever import HydraDBRetriever
 
@@ -10,6 +10,7 @@ __all__ = [
     "HydraDBClient",
     "HydraChunk",
     "HydraDBError",
+    "HydraDBIngestError",
     "HydraDBRetriever",
     "HydraDBChatMessageHistory",
 ]

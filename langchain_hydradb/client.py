@@ -34,6 +34,21 @@ class HydraDBError(RuntimeError):
     """Raised when a request fails, or the API returns an error envelope."""
 
 
+class HydraDBIngestError(HydraDBError):
+    """An ingest was accepted, but HydraDB rejected one or more items.
+
+    The other items are queued. Do not resend the whole batch: that stores the
+    queued items again. ``ack`` is the full ingest response; ``ack["results"]``
+    has one entry per item, in request order. ``failed_ids`` lists the
+    rejected item ids.
+    """
+
+    def __init__(self, message: str, ack: dict[str, Any], failed_ids: list[str]) -> None:
+        super().__init__(message)
+        self.ack = ack
+        self.failed_ids = failed_ids
+
+
 @dataclass
 class HydraChunk:
     """A single recalled chunk, normalised across memory/knowledge results."""
@@ -130,7 +145,8 @@ class HydraDBClient:
         return body.get("data") or {}
 
     def _ingest(self, files: Any) -> dict[str, Any]:
-        """POST /context/ingest and raise if the ack reports a failed item.
+        """POST /context/ingest; raise :class:`HydraDBIngestError` if the ack
+        reports a failed item.
 
         An accepted request can still reject single items (``failed_count``,
         ``results[].error``). Items that were queued stay queued; nothing is
@@ -142,9 +158,11 @@ class HydraDBClient:
         ]
         if failed or int(data.get("failed_count") or 0) > 0:
             detail = [f"{r.get('id')}: {r.get('error') or r.get('error_code')}" for r in failed]
-            raise HydraDBError(
+            raise HydraDBIngestError(
                 f"ingest rejected {max(len(failed), int(data.get('failed_count') or 0))} "
-                f"item(s), {int(data.get('success_count') or 0)} queued: {detail[:10]}"
+                f"item(s), {int(data.get('success_count') or 0)} queued: {detail[:10]}",
+                ack=data,
+                failed_ids=[str(r.get("id")) for r in failed],
             )
         return data
 

@@ -16,6 +16,7 @@ from langchain_hydradb import (
     HydraDBChatMessageHistory,
     HydraDBClient,
     HydraDBError,
+    HydraDBIngestError,
     HydraDBRetriever,
 )
 from langchain_hydradb.client import _extract_text, _to_chunk
@@ -390,10 +391,14 @@ def test_history_raises_when_ingest_rejects_a_message():
                 },
             },
         )
-        with pytest.raises(HydraDBError, match="lc-2"):
+        with pytest.raises(HydraDBIngestError, match="lc-2") as err:
             HydraDBChatMessageHistory(_client(), session_id="a").add_messages(
                 [HumanMessage("one"), HumanMessage("two")]
             )
+    # Callers can tell what was queued, so they need not resend the whole batch.
+    assert isinstance(err.value, HydraDBError)
+    assert err.value.failed_ids == ["lc-2"]
+    assert [r["status"] for r in err.value.ack["results"]] == ["queued", "failed"]
 
 
 @responses.activate
@@ -403,7 +408,7 @@ def test_add_text_raises_when_ingest_reports_a_failure():
         f"{BASE}/context/ingest",
         json={"success": True, "data": {"success_count": 0, "failed_count": 1, "results": []}},
     )
-    with pytest.raises(HydraDBError):
+    with pytest.raises(HydraDBIngestError):
         _client().add_text("hello")
 
 
