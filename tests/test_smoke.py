@@ -1,24 +1,23 @@
-"""Offline tests: verify wire format and mapping without hitting the network."""
+"""Offline tests: verify wire format and mapping through the SDK against a loopback server."""
 
 import json
 
-import responses
+import pytest
 
-from langchain_hydradb import HydraDBClient, HydraDBRetriever
-
-BASE = "https://api.hydradb.com"
+from langchain_hydradb import HydraDBClient, HydraDBError, HydraDBRetriever
 
 
-def _client():
-    return HydraDBClient(api_key="test-key", tenant_id="test_beam", sub_tenant_id="")
+def _client(httpserver):
+    return HydraDBClient(
+        api_key="test-key", tenant_id="test_beam", sub_tenant_id="team", base_url=httpserver.url_for("")
+    )
 
 
-@responses.activate
-def test_query_builds_body_and_normalises_chunks():
-    responses.add(
-        responses.POST,
-        f"{BASE}/query",
-        json={
+def test_query_builds_body_and_normalises_chunks(httpserver):
+    httpserver.expect_request(
+        "/query", method="POST", headers={"Authorization": "Bearer test-key", "API-Version": "2"}
+    ).respond_with_json(
+        {
             "success": True,
             "data": {
                 "chunks": [
@@ -34,62 +33,53 @@ def test_query_builds_body_and_normalises_chunks():
         },
         status=200,
     )
-    chunks = _client().query("deploy?", kind="memory", max_results=3)
+    chunks = _client(httpserver).query("deploy?", kind="memory", max_results=3)
     assert len(chunks) == 1
     assert chunks[0].text == "we deploy on Fridays"
     assert chunks[0].id == "c1"
     assert chunks[0].source_title == "CLAUDE.md"
 
-    sent = json.loads(responses.calls[0].request.body)
+    sent = json.loads(httpserver.log[0][0].get_data())
     assert sent["database"] == "test_beam"
-    assert "tenant_id" not in sent and "collection" not in sent
+    assert sent["collection"] == "team"
+    assert "tenant_id" not in sent and "sub_tenant_id" not in sent
     assert sent["type"] == "memory"
     assert sent["max_results"] == 3
-    assert responses.calls[0].request.headers["API-Version"] == "2"
 
 
-@responses.activate
-def test_query_unwraps_content_envelope():
+def test_query_unwraps_content_envelope(httpserver):
     envelope = json.dumps(
         {"id": "s1", "title": "int-check", "content": {"text": "the prose", "html_base64": ""}}
     )
-    responses.add(
-        responses.POST,
-        f"{BASE}/query",
-        json={
+    httpserver.expect_request("/query", method="POST").respond_with_json(
+        {
             "success": True,
             "data": {"chunks": [{"chunk_uuid": "s1_c0", "chunk_content": envelope, "relevancy_score": 0.7}]},
             "error": None,
         },
         status=200,
     )
-    chunks = _client().query("q", kind="knowledge")
+    chunks = _client(httpserver).query("q", kind="knowledge")
     assert chunks[0].text == "the prose"
     assert "html_base64" not in chunks[0].text
     assert chunks[0].score == 0.7
 
 
-@responses.activate
-def test_query_passes_through_non_json_content():
-    responses.add(
-        responses.POST,
-        f"{BASE}/query",
-        json={
+def test_query_passes_through_non_json_content(httpserver):
+    httpserver.expect_request("/query", method="POST").respond_with_json(
+        {
             "success": True,
             "data": {"chunks": [{"chunk_uuid": "x", "chunk_content": '{"content": not json'}]},
             "error": None,
         },
         status=200,
     )
-    assert _client().query("q")[0].text == '{"content": not json'
+    assert _client(httpserver).query("q")[0].text == '{"content": not json'
 
 
-@responses.activate
-def test_retriever_both_sends_one_query_over_all_stores():
-    responses.add(
-        responses.POST,
-        f"{BASE}/query",
-        json={
+def test_retriever_both_sends_one_query_over_all_stores(httpserver):
+    httpserver.expect_request("/query", method="POST").respond_with_json(
+        {
             "success": True,
             "data": {
                 "chunks": [
@@ -101,65 +91,83 @@ def test_retriever_both_sends_one_query_over_all_stores():
         },
         status=200,
     )
-    retriever = HydraDBRetriever(client=_client(), kind="both", max_results=2)
+    retriever = HydraDBRetriever(client=_client(httpserver), kind="both", max_results=2)
     docs = retriever.invoke("q")
-    assert len(responses.calls) == 1
-    assert json.loads(responses.calls[0].request.body)["type"] == "all"
+    assert len(httpserver.log) == 1
+    assert json.loads(httpserver.log[0][0].get_data())["type"] == "all"
     assert [d.metadata["source"] for d in docs] == ["memory", "knowledge"]
 
 
-@responses.activate
-def test_add_text_uploads_a_text_document():
-    responses.add(
-        responses.POST,
-        f"{BASE}/context/ingest",
-        json={"success": True, "data": {"success_count": 1}, "error": None},
+def test_add_text_uploads_a_text_document(httpserver):
+    httpserver.expect_request("/context/ingest", method="POST").respond_with_json(
+        {"success": True, "data": {"success_count": 1}, "error": None},
         status=200,
     )
-    out = _client().add_text("remember pnpm", title="pref", source_id="src-1")
+    out = _client(httpserver).add_text("remember pnpm", title="pref", source_id="src-1")
     assert out == {"success_count": 1}
-    body = responses.calls[0].request.body
-    assert b'name="documents"; filename="pref.txt"' in body
-    assert b"remember pnpm" in body
-    assert b'[{"id": "src-1"}]' in body
-    assert b"app_knowledge" not in body
-    assert b'name="database"' in body and b"test_beam" in body
+    request = httpserver.log[0][0]
+    assert request.form["database"] == "test_beam"
+    assert request.form["collection"] == "team"
+    assert request.form["type"] == "knowledge"
+    assert json.loads(request.form["document_metadata"]) == [{"id": "src-1"}]
+    assert "app_knowledge" not in request.form
+    upload = request.files["documents"]
+    assert upload.filename == "pref.txt"
+    assert upload.read() == b"remember pnpm"
 
 
-@responses.activate
-def test_delete_uses_delete_context_with_body():
-    responses.add(
-        responses.DELETE,
-        f"{BASE}/context",
-        json={"success": True, "data": {"deleted_count": 1}, "error": None},
+def test_add_conversation_writes_a_memory_pair(httpserver):
+    httpserver.expect_request("/context/ingest", method="POST").respond_with_json(
+        {"success": True, "data": {"success_count": 1}, "error": None}
+    )
+    _client(httpserver).add_conversation("hi", "hello", infer=False)
+    form = httpserver.log[0][0].form
+    assert form["type"] == "memory"
+    [item] = json.loads(form["memories"])
+    assert item["user_assistant_pairs"] == [{"user": "hi", "assistant": "hello"}]
+    assert item["infer"] is False
+
+
+def test_delete_uses_delete_context_with_body(httpserver):
+    httpserver.expect_request("/context", method="DELETE").respond_with_json(
+        {"success": True, "data": {"deleted_count": 1}, "error": None},
         status=200,
     )
-    out = _client().delete(["src-1"], kind="knowledge")
+    out = _client(httpserver).delete(["src-1"], kind="knowledge")
     assert out["deleted_count"] == 1
-    sent = json.loads(responses.calls[0].request.body)
+    sent = json.loads(httpserver.log[0][0].get_data())
     assert sent["ids"] == ["src-1"]
     assert sent["database"] == "test_beam"
+    assert sent["collection"] == "team"
+    assert sent["type"] == "knowledge"
 
 
-@responses.activate
-def test_add_conversation_writes_a_memory_pair():
-    responses.add(
-        responses.POST,
-        f"{BASE}/context/ingest",
-        json={"success": True, "data": {"success_count": 1}, "error": None},
+@pytest.mark.parametrize("status", [200, 400, 503])
+def test_sdk_errors_keep_the_plugin_error_type_and_redact_the_key(httpserver, status):
+    httpserver.expect_oneshot_request("/query", method="POST").respond_with_json(
+        {"success": False, "error": {"code": "ERROR", "message": "rejected test-key"}},
+        status=status,
     )
-    _client().add_conversation("hi", "hello", infer=False)
-    body = responses.calls[0].request.body
-    assert b'name="type"\r\n\r\nmemory' in body
-    assert b'"user_assistant_pairs": [{"user": "hi", "assistant": "hello"}]' in body
+    with pytest.raises(HydraDBError, match=r"ERROR: rejected \[redacted\]"):
+        _client(httpserver).query("q")
+    assert len(httpserver.log) == 1
+
+
+def test_incompatible_sdk_version_reports_install_command(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    sdk = tmp_path / ".hydradb" / "python-plugins" / "node_modules" / "@hydradb" / "sdk"
+    sdk.mkdir(parents=True)
+    (sdk / "package.json").write_text('{"version":"2.1.9"}', encoding="utf-8")
+    with pytest.raises(HydraDBError, match=r"npm install .* @hydradb/sdk@2\.1\.8"):
+        HydraDBClient(api_key="test-key", tenant_id="test_beam")
 
 
 def test_database_and_collection_names():
     c = HydraDBClient(api_key="k", database="db1", collection="team")
     assert (c.database, c.collection, c.tenant_id, c.sub_tenant_id) == ("db1", "team", "db1", "team")
     assert c._scope() == {"database": "db1", "collection": "team"}
-    import pytest
-
     with pytest.raises(ValueError):
         HydraDBClient(api_key="k", tenant_id="a", database="b")
     with pytest.raises(ValueError):

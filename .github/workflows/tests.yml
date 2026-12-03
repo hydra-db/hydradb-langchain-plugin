@@ -1,0 +1,39 @@
+# Run the tests on every pull request and on pushes to main.
+# The steps are the same as the test steps in publish.yml.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # The client runs @hydradb/sdk with Node.js (see README, Install).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the HydraDB TypeScript SDK
+        run: npm install --prefix "$HOME/.hydradb/python-plugins" --save-exact @hydradb/sdk@2.1.8
+
+      - name: Run tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+          python -m pytest -q

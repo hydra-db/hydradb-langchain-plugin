@@ -8,8 +8,6 @@ returns every stored row when the request carries no filter.
 import json
 
 import pytest
-import requests
-import responses
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from langchain_hydradb import (
@@ -20,8 +18,7 @@ from langchain_hydradb import (
     HydraDBRetriever,
 )
 from langchain_hydradb.client import _extract_text, _to_chunk
-
-BASE = "https://api.hydradb.com"
+from werkzeug import Response
 
 # A real production chunk shape: the stored envelope, then graph enrichment.
 ENVELOPE = json.dumps(
@@ -42,12 +39,25 @@ ENVELOPE = json.dumps(
 ENRICHED = ENVELOPE + "\n\nExtra context: Deployments happen only on Fridays."
 
 
-def _client():
-    return HydraDBClient(api_key="test-key", tenant_id="test_db")
+@pytest.fixture
+def client(httpserver):
+    return HydraDBClient(api_key="test-key", tenant_id="test_db", base_url=httpserver.url_for(""))
 
 
 def _ok(data):
-    return (200, {}, json.dumps({"success": True, "data": data, "error": None}))
+    return Response(
+        json.dumps({"success": True, "data": data, "error": None}), content_type="application/json"
+    )
+
+
+def _reply(httpserver, path, method, data):
+    httpserver.expect_request(path, method=method).respond_with_json(
+        {"success": True, "data": data, "error": None}
+    )
+
+
+def _sent(httpserver, path):
+    return [json.loads(r.get_data()) for r, _ in httpserver.log if r.path == path]
 
 
 # --- OSS-75: recall must return the text, never the stored envelope ----------
@@ -80,14 +90,9 @@ def test_plain_text_and_json_lookalikes_pass_through():
     assert _extract_text('{"a": 1}') == '{"a": 1}'
 
 
-@responses.activate
-def test_query_returns_clean_text_for_enriched_chunk():
-    responses.add(
-        responses.POST,
-        f"{BASE}/query",
-        json={"success": True, "data": {"chunks": [{"chunk_uuid": "c", "chunk_content": ENRICHED}]}},
-    )
-    docs = HydraDBRetriever(client=_client()).invoke("when do we deploy?")
+def test_query_returns_clean_text_for_enriched_chunk(httpserver, client):
+    _reply(httpserver, "/query", "POST", {"chunks": [{"chunk_uuid": "c", "chunk_content": ENRICHED}]})
+    docs = HydraDBRetriever(client=client).invoke("when do we deploy?")
     assert docs[0].page_content.startswith("We deploy on Fridays only.")
     assert "acl_" not in docs[0].page_content
 
@@ -110,15 +115,14 @@ class FakeServer:
         self.rows = []  # dicts: id, type, text, additional_metadata
         self.queries = []
 
-    def install(self, rsps):
-        rsps.add_callback(responses.POST, f"{BASE}/context/ingest", callback=self._ingest)
-        rsps.add_callback(responses.POST, f"{BASE}/query", callback=self._query)
-        rsps.add_callback(responses.POST, f"{BASE}/context/list", callback=self._list)
-        rsps.add_callback(responses.DELETE, f"{BASE}/context", callback=self._delete)
+    def install(self, httpserver):
+        httpserver.expect_request("/context/ingest", method="POST").respond_with_handler(self._ingest)
+        httpserver.expect_request("/query", method="POST").respond_with_handler(self._query)
+        httpserver.expect_request("/context/list", method="POST").respond_with_handler(self._list)
+        httpserver.expect_request("/context", method="DELETE").respond_with_handler(self._delete)
 
     def _ingest(self, request):
-        body = request.body if isinstance(request.body, bytes) else request.body.encode()
-        fields = _multipart_fields(body, request.headers["Content-Type"])
+        fields = request.form
         kind = fields.get("type", "knowledge")
         items = []
         if "memories" in fields:
@@ -147,7 +151,7 @@ class FakeServer:
         return all(row["additional_metadata"].get(k) == v for k, v in want.items())
 
     def _query(self, request):
-        body = json.loads(request.body)
+        body = json.loads(request.get_data())
         self.queries.append(body)
         kind = body.get("type", "knowledge")
         hits = [
@@ -169,7 +173,7 @@ class FakeServer:
         return _ok({"chunks": chunks[: body.get("max_results", 10)]})
 
     def _list(self, request):
-        body = json.loads(request.body)
+        body = json.loads(request.get_data())
         kind = body.get("type", "knowledge")
         id_key = "memory_id" if kind == "memory" else "id"
         hits = [
@@ -185,35 +189,21 @@ class FakeServer:
         return _ok({rows_key: part, "pagination": {"has_next": page * size < len(hits)}})
 
     def _delete(self, request):
-        body = json.loads(request.body)
+        body = json.loads(request.get_data())
         ids = set(body["ids"])
         results = [{"id": i, "deleted": any(r["id"] == i for r in self.rows)} for i in body["ids"]]
         self.rows = [r for r in self.rows if r["id"] not in ids]
         return _ok({"deleted_count": sum(x["deleted"] for x in results), "results": results})
 
 
-def _multipart_fields(body, content_type):
-    boundary = content_type.split("boundary=")[1].encode()
-    out = {}
-    for part in body.split(b"--" + boundary):
-        if b"\r\n\r\n" not in part:
-            continue
-        head, value = part.split(b"\r\n\r\n", 1)
-        name = head.split(b'name="')[1].split(b'"')[0].decode()
-        out[name] = value.rsplit(b"\r\n", 1)[0].decode()
-    return out
-
-
 @pytest.fixture
-def server():
+def server(httpserver):
     fake = FakeServer()
-    with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
-        fake.install(rsps)
-        yield fake
+    fake.install(httpserver)
+    return fake
 
 
-def test_two_sessions_do_not_see_each_other(server):
-    client = _client()
+def test_two_sessions_do_not_see_each_other(server, client):
     alice = HydraDBChatMessageHistory(client, session_id="alice")
     bob = HydraDBChatMessageHistory(client, session_id="bob")
     alice.add_messages([HumanMessage("My favourite colour is teal"), AIMessage("Noted.")])
@@ -226,8 +216,15 @@ def test_two_sessions_do_not_see_each_other(server):
     assert HydraDBChatMessageHistory(client, session_id="carol").messages == []
 
 
-def test_history_keeps_order_roles_and_consecutive_messages(server):
-    history = HydraDBChatMessageHistory(_client(), session_id="s1")
+def test_history_reads_send_the_session_filter(server, client):
+    HydraDBChatMessageHistory(client, session_id="s1").messages
+    [sent] = server.queries
+    assert sent["type"] == "memory"
+    assert sent["metadata_filters"] == {"additional_metadata": {"session_id": "s1"}}
+
+
+def test_history_keeps_order_roles_and_consecutive_messages(server, client):
+    history = HydraDBChatMessageHistory(client, session_id="s1")
     history.add_messages(
         [
             SystemMessage("be brief"),
@@ -241,37 +238,33 @@ def test_history_keeps_order_roles_and_consecutive_messages(server):
     assert [m.content for m in msgs] == ["be brief", "first", "second", "reply"]
 
 
-def test_history_drops_rows_from_other_sessions_even_if_server_returns_them():
+def test_history_drops_rows_from_other_sessions_even_if_server_returns_them(httpserver, client):
     """Defense in depth: never show a row whose session_id is not ours."""
-    with responses.RequestsMock() as rsps:
-        rsps.add(
-            responses.POST,
-            f"{BASE}/query",
-            json={
-                "success": True,
-                "data": {
-                    "chunks": [
-                        {"chunk_content": "mine", "additional_metadata": {"session_id": "a", "role": "human", "seq": 1}},
-                        {"chunk_content": "theirs", "additional_metadata": {"session_id": "b", "role": "human", "seq": 2}},
-                        {"chunk_content": "untagged", "additional_metadata": {}},
-                    ]
-                },
-            },
-        )
-        msgs = HydraDBChatMessageHistory(_client(), session_id="a").messages
+    _reply(
+        httpserver,
+        "/query",
+        "POST",
+        {
+            "chunks": [
+                {"chunk_content": "mine", "additional_metadata": {"session_id": "a", "role": "human", "seq": 1}},
+                {"chunk_content": "theirs", "additional_metadata": {"session_id": "b", "role": "human", "seq": 2}},
+                {"chunk_content": "untagged", "additional_metadata": {}},
+            ]
+        },
+    )
+    msgs = HydraDBChatMessageHistory(client, session_id="a").messages
     assert [m.content for m in msgs] == ["mine"]
 
 
-def test_history_writes_v2_memory_shape_with_session(server):
-    HydraDBChatMessageHistory(_client(), session_id="s9").add_message(HumanMessage("hi"))
+def test_history_writes_v2_memory_shape_with_session(server, client):
+    HydraDBChatMessageHistory(client, session_id="s9").add_message(HumanMessage("hi"))
     row = server.rows[0]
     assert row["type"] == "memory"
     assert row["additional_metadata"]["session_id"] == "s9"
     assert row["additional_metadata"]["role"] == "human"
 
 
-def test_clear_deletes_only_this_session(server):
-    client = _client()
+def test_clear_deletes_only_this_session(server, client):
     a = HydraDBChatMessageHistory(client, session_id="a")
     b = HydraDBChatMessageHistory(client, session_id="b")
     for i in range(3):
@@ -282,85 +275,74 @@ def test_clear_deletes_only_this_session(server):
     assert [m.content for m in b.messages] == ["b0"]
 
 
-def test_empty_session_id_is_rejected():
+def test_empty_session_id_is_rejected(client):
     with pytest.raises(ValueError):
-        HydraDBChatMessageHistory(_client(), session_id="")
+        HydraDBChatMessageHistory(client, session_id="")
 
 
 # --- request errors are HydraDBError ------------------------------------------
 
 
-@responses.activate
 def test_network_errors_are_wrapped():
-    responses.add(responses.POST, f"{BASE}/query", body=requests.ConnectionError("boom"))
+    # Port 9 (discard) on loopback: nothing listens, so the connection fails.
+    unreachable = HydraDBClient(api_key="test-key", tenant_id="test_db", base_url="http://127.0.0.1:9", timeout=5)
     with pytest.raises(HydraDBError):
-        _client().query("x")
+        unreachable.query("x")
 
 
-@responses.activate
-def test_list_ids_fails_loudly_on_unknown_shape():
-    responses.add(responses.POST, f"{BASE}/context/list", json={"success": True, "data": {"rows": []}})
+def test_list_ids_fails_loudly_on_unknown_shape(httpserver, client):
+    _reply(httpserver, "/context/list", "POST", {"rows": []})
     with pytest.raises(HydraDBError):
-        _client().list_ids(kind="memory")
+        client.list_ids(kind="memory")
 
 
-def test_clear_raises_when_a_delete_fails():
-    with responses.RequestsMock() as rsps:
-        rsps.add(
-            responses.POST,
-            f"{BASE}/context/list",
-            json={
-                "success": True,
-                "data": {"user_memories": [{"memory_id": "m1", "additional_metadata": {"session_id": "a"}}]},
-            },
-        )
-        rsps.add(
-            responses.DELETE,
-            f"{BASE}/context",
-            json={"success": True, "data": {"deleted_count": 0, "results": [{"id": "m1", "deleted": False}]}},
-        )
-        with pytest.raises(HydraDBError):
-            HydraDBChatMessageHistory(_client(), session_id="a").clear()
+def test_list_sends_the_filter_and_paging(httpserver, client):
+    _reply(httpserver, "/context/list", "POST", {"user_memories": [], "pagination": {"has_next": False}})
+    client.list_ids(kind="memory", filters={"additional_metadata": {"session_id": "a"}})
+    [sent] = _sent(httpserver, "/context/list")
+    assert sent["filters"] == {"additional_metadata": {"session_id": "a"}}
+    assert (sent["type"], sent["page"], sent["page_size"]) == ("memory", 1, 100)
+    assert sent["database"] == "test_db"
 
 
-def test_clear_never_deletes_rows_of_another_session():
+def test_clear_raises_when_a_delete_fails(httpserver, client):
+    _reply(
+        httpserver,
+        "/context/list",
+        "POST",
+        {"user_memories": [{"memory_id": "m1", "additional_metadata": {"session_id": "a"}}]},
+    )
+    _reply(httpserver, "/context", "DELETE", {"deleted_count": 0, "results": [{"id": "m1", "deleted": False}]})
+    with pytest.raises(HydraDBError):
+        HydraDBChatMessageHistory(client, session_id="a").clear()
+
+
+def test_clear_never_deletes_rows_of_another_session(httpserver, client):
     """If the list filter is ignored, clear() must still delete only its own rows."""
-    with responses.RequestsMock() as rsps:
-        rsps.add(
-            responses.POST,
-            f"{BASE}/context/list",
-            json={
-                "success": True,
-                "data": {
-                    "user_memories": [
-                        {"memory_id": "mine", "additional_metadata": {"session_id": "a"}},
-                        {"memory_id": "theirs", "additional_metadata": {"session_id": "b"}},
-                        {"memory_id": "untagged", "additional_metadata": {}},
-                    ],
-                    "pagination": {"has_next": False},
-                },
-            },
-        )
-        rsps.add(
-            responses.DELETE,
-            f"{BASE}/context",
-            json={"success": True, "data": {"deleted_count": 1, "results": [{"id": "mine", "deleted": True}]}},
-        )
-        HydraDBChatMessageHistory(_client(), session_id="a").clear()
-        sent = json.loads(rsps.calls[1].request.body)
+    _reply(
+        httpserver,
+        "/context/list",
+        "POST",
+        {
+            "user_memories": [
+                {"memory_id": "mine", "additional_metadata": {"session_id": "a"}},
+                {"memory_id": "theirs", "additional_metadata": {"session_id": "b"}},
+                {"memory_id": "untagged", "additional_metadata": {}},
+            ],
+            "pagination": {"has_next": False},
+        },
+    )
+    _reply(httpserver, "/context", "DELETE", {"deleted_count": 1, "results": [{"id": "mine", "deleted": True}]})
+    HydraDBChatMessageHistory(client, session_id="a").clear()
+    [sent] = _sent(httpserver, "/context")
     assert sent["ids"] == ["mine"]
     assert sent["type"] == "memory"
 
 
-@responses.activate
-def test_list_stops_on_empty_page_even_if_has_next():
-    responses.add(
-        responses.POST,
-        f"{BASE}/context/list",
-        json={"success": True, "data": {"user_memories": [], "pagination": {"has_next": True}}},
-    )
-    assert _client().list_ids(kind="memory") == []
-    assert len(responses.calls) == 1
+def test_list_stops_on_empty_page_even_if_has_next(httpserver, client):
+    _reply(httpserver, "/context/list", "POST", {"user_memories": [], "pagination": {"has_next": True}})
+    assert client.list_ids(kind="memory") == []
+    assert len(httpserver.log) == 1
 
 
 def test_list_content_without_text_is_kept():
@@ -373,48 +355,38 @@ def test_list_content_without_text_is_kept():
 # --- bot review round 1: rejected writes, literal JSON, kind="both" ------------
 
 
-def test_history_raises_when_ingest_rejects_a_message():
+def test_history_raises_when_ingest_rejects_a_message(httpserver, client):
     """An accepted request can still report failed items; never drop them silently."""
-    with responses.RequestsMock() as rsps:
-        rsps.add(
-            responses.POST,
-            f"{BASE}/context/ingest",
-            json={
-                "success": True,
-                "data": {
-                    "success_count": 1,
-                    "failed_count": 1,
-                    "results": [
-                        {"id": "lc-1", "status": "queued", "error": None},
-                        {"id": "lc-2", "status": "failed", "error": "too large", "error_code": "INVALID_INPUT"},
-                    ],
-                },
-            },
-        )
-        with pytest.raises(HydraDBIngestError, match="lc-2") as err:
-            HydraDBChatMessageHistory(_client(), session_id="a").add_messages(
-                [HumanMessage("one"), HumanMessage("two")]
-            )
+    _reply(
+        httpserver,
+        "/context/ingest",
+        "POST",
+        {
+            "success_count": 1,
+            "failed_count": 1,
+            "results": [
+                {"id": "lc-1", "status": "queued", "error": None},
+                {"id": "lc-2", "status": "failed", "error": "too large", "error_code": "INVALID_INPUT"},
+            ],
+        },
+    )
+    with pytest.raises(HydraDBIngestError, match="lc-2") as err:
+        HydraDBChatMessageHistory(client, session_id="a").add_messages([HumanMessage("one"), HumanMessage("two")])
     # Callers can tell what was queued, so they need not resend the whole batch.
     assert isinstance(err.value, HydraDBError)
     assert err.value.failed_ids == ["lc-2"]
     assert [r["status"] for r in err.value.ack["results"]] == ["queued", "failed"]
 
 
-@responses.activate
-def test_add_text_raises_when_ingest_reports_a_failure():
-    responses.add(
-        responses.POST,
-        f"{BASE}/context/ingest",
-        json={"success": True, "data": {"success_count": 0, "failed_count": 1, "results": []}},
-    )
+def test_add_text_raises_when_ingest_reports_a_failure(httpserver, client):
+    _reply(httpserver, "/context/ingest", "POST", {"success_count": 0, "failed_count": 1, "results": []})
     with pytest.raises(HydraDBIngestError):
-        _client().add_text("hello")
+        client.add_text("hello")
 
 
-def test_history_keeps_literal_json_messages(server):
+def test_history_keeps_literal_json_messages(server, client):
     """Memories come back verbatim; a message that is JSON must not be unwrapped or dropped."""
-    history = HydraDBChatMessageHistory(_client(), session_id="s1")
+    history = HydraDBChatMessageHistory(client, session_id="s1")
     literal = ['{"acl_enabled":false,"reason":"draft"}', '{"text":"inner","note":"outer"}']
     history.add_messages([HumanMessage(literal[0]), AIMessage(literal[1])])
     assert [m.content for m in history.messages] == literal
@@ -426,8 +398,7 @@ def test_literal_json_with_acl_key_is_not_an_envelope():
     assert _to_chunk({"chunk_content": '{"text":"x","n":1}', "source_type": "memory"}).text == '{"text":"x","n":1}'
 
 
-@responses.activate
-def test_client_query_maps_both_to_all():
-    responses.add(responses.POST, f"{BASE}/query", json={"success": True, "data": {"chunks": []}})
-    _client().query("q", kind="both")
-    assert json.loads(responses.calls[0].request.body)["type"] == "all"
+def test_client_query_maps_both_to_all(httpserver, client):
+    _reply(httpserver, "/query", "POST", {"chunks": []})
+    client.query("q", kind="both")
+    assert _sent(httpserver, "/query")[0]["type"] == "all"

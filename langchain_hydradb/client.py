@@ -1,37 +1,39 @@
-"""Minimal HydraDB HTTP client - public API v2 only.
+"""HydraDB client for LangChain, backed by the HydraDB TypeScript SDK.
 
-Wraps the public endpoints these integrations need:
+Calls go through ``@hydradb/sdk`` in a small Node.js bridge (``_sdk.cjs``):
 
-* ``POST /query``          - hybrid recall over knowledge, memory or both (JSON body)
-* ``POST /context/ingest`` - write knowledge (``documents``) or memories (``memories``)
-* ``POST /context/list``   - list stored context, with exact-match metadata filters
-* ``DELETE /context``      - remove context by id (JSON body)
+* ``query``          - hybrid recall over knowledge, memory or both
+* ``context.ingest`` - write knowledge (``documents``) or memories (``memories``)
+* ``context.list``   - list stored context, with exact-match metadata filters
+* ``context.delete`` - remove context by id
 
-Auth is ``Authorization: Bearer <api_key>`` plus ``API-Version: 2``. Responses
-are the standard ``{"success", "data", "error", "meta"}`` envelope; recall
-results live in ``data.chunks``. Chunks are normalised so callers do not depend
-on the wire shape.
+The SDK sends the key, the ``API-Version`` header and the timeout. Responses
+come back as the wire JSON (snake_case). Recall chunks are normalised so
+callers do not depend on the wire shape.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import re
+import shutil
+import subprocess
 import uuid
 import warnings
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable
 
-import requests
-
 DEFAULT_BASE_URL = "https://api.hydradb.com"
+_SDK_VERSION = "2.1.8"
 
 # Page size for POST /context/list and batch size for DELETE /context.
 _PAGE_SIZE = 100
 
 
 class HydraDBError(RuntimeError):
-    """Raised when a request fails, or the API returns an error envelope."""
+    """Raised when a request fails, or the HydraDB SDK reports an error."""
 
 
 class HydraDBIngestError(HydraDBError):
@@ -63,7 +65,10 @@ class HydraChunk:
 
 
 class HydraDBClient:
-    """Thin, dependency-light client for HydraDB recall and ingestion.
+    """Synchronous Python client backed by the HydraDB TypeScript SDK.
+
+    Needs Node.js 22 or later and ``@hydradb/sdk@2.1.8`` installed in
+    ``~/.hydradb/python-plugins`` (see the README).
 
     ``database`` (formerly ``tenant_id``) is the hard isolation boundary.
     ``collection`` (formerly ``sub_tenant_id``) is an optional group inside it;
@@ -78,7 +83,6 @@ class HydraDBClient:
         sub_tenant_id: str = "",
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 15.0,
-        session: requests.Session | None = None,
         *,
         database: str = "",
         collection: str = "",
@@ -97,7 +101,19 @@ class HydraDBClient:
         self.collection = collection or sub_tenant_id
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        self._session = session or requests.Session()
+        self._node = shutil.which("node")
+        if not self._node:
+            raise HydraDBError("Node.js 22 or later is required to run the HydraDB TypeScript SDK")
+        self._sdk = Path.home() / ".hydradb" / "python-plugins" / "node_modules" / "@hydradb" / "sdk"
+        try:
+            version = json.loads((self._sdk / "package.json").read_text(encoding="utf-8"))["version"]
+        except (OSError, ValueError, KeyError, TypeError):
+            version = None
+        if version != _SDK_VERSION:
+            raise HydraDBError(
+                'Install the HydraDB TypeScript SDK with '
+                f'npm install --prefix "$HOME/.hydradb/python-plugins" --save-exact @hydradb/sdk@{_SDK_VERSION}'
+            )
 
     # Old attribute names, kept for callers of 0.1.x.
     @property
@@ -108,51 +124,49 @@ class HydraDBClient:
     def sub_tenant_id(self) -> str:
         return self.collection
 
-    @property
-    def _auth_headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.api_key}", "API-Version": "2"}
-
     def _scope(self) -> dict[str, str]:
         scope = {"database": self.database}
         if self.collection:
             scope["collection"] = self.collection
         return scope
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    def _call(self, operation: str, **request: Any) -> dict[str, Any]:
+        payload = {
+            "operation": operation,
+            "token": self.api_key,
+            "baseUrl": self.base_url,
+            "timeoutInSeconds": self.timeout,
+            "request": {**self._scope(), **request},
+        }
         try:
-            resp = self._session.request(
-                method,
-                f"{self.base_url}{path}",
-                headers=self._auth_headers,
-                timeout=self.timeout,
-                **kwargs,
+            result = subprocess.run(
+                [self._node, str(Path(__file__).with_name("_sdk.cjs")), str(self._sdk)],
+                input=json.dumps(payload),
+                text=True,
+                encoding="utf-8",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=self.timeout + 1,
+                check=True,
             )
-        except requests.RequestException as exc:
-            raise HydraDBError(f"{method} {path} failed: {exc}") from exc
-        return self._unwrap(resp)
+            response = json.loads(result.stdout)
+        except subprocess.TimeoutExpired:
+            raise HydraDBError("HydraDB SDK request timed out") from None
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            raise HydraDBError("HydraDB SDK bridge failed") from None
+        if "error" in response:
+            raise HydraDBError(response["error"].replace(self.api_key, "[redacted]"))
+        return response["data"]
 
-    def _unwrap(self, resp: requests.Response) -> dict[str, Any]:
-        try:
-            body = resp.json()
-        except ValueError:
-            raise HydraDBError(f"HTTP {resp.status_code}: {resp.text[:200]}") from None
-        if not isinstance(body, dict) or not body.get("success", False):
-            err = (body.get("error") if isinstance(body, dict) else None) or {}
-            raise HydraDBError(
-                f"HTTP {resp.status_code} {err.get('code', 'ERROR')}: "
-                f"{err.get('message', resp.text[:200])}"
-            )
-        return body.get("data") or {}
-
-    def _ingest(self, files: Any) -> dict[str, Any]:
-        """POST /context/ingest; raise :class:`HydraDBIngestError` if the ack
+    def _ingest(self, **request: Any) -> dict[str, Any]:
+        """Ingest through the SDK; raise :class:`HydraDBIngestError` if the ack
         reports a failed item.
 
         An accepted request can still reject single items (``failed_count``,
         ``results[].error``). Items that were queued stay queued; nothing is
         retried.
         """
-        data = self._request("POST", "/context/ingest", files=files)
+        data = self._call("ingest", **request)
         failed = [
             r for r in data.get("results") or [] if r.get("error") or r.get("error_code")
         ]
@@ -185,19 +199,19 @@ class HydraDBClient:
         ``metadata_filters`` is sent as-is, for example
         ``{"additional_metadata": {"session_id": "abc"}}``.
         """
-        payload: dict[str, Any] = {
-            **self._scope(),
+        request: dict[str, Any] = {
             "query": query,
             "type": "all" if kind == "both" else kind,
             "mode": mode,
-            "max_results": max_results,
+            "maxResults": max_results,
             "alpha": alpha,
-            "recency_bias": recency_bias,
-            "graph_context": graph_context,
+            "recencyBias": recency_bias,
+            "graphContext": graph_context,
         }
         if metadata_filters:
-            payload["metadata_filters"] = metadata_filters
-        data = self._request("POST", "/query", json=payload)
+            # Sent as-is: the SDK passes this object through without renaming keys.
+            request["metadataFilters"] = metadata_filters
+        data = self._call("query", **request)
         return [_to_chunk(c) for c in (data.get("chunks") or [])]
 
     # --- writes ---------------------------------------------------------------
@@ -211,10 +225,7 @@ class HydraDBClient:
         :meth:`add_text`. Ingestion is asynchronous: a success here means the
         sources were queued, not yet indexed.
         """
-        fields = {k: (None, v) for k, v in self._scope().items()}
-        fields["type"] = (None, "knowledge")
-        fields["app_knowledge"] = (None, json.dumps(list(items)))
-        return self._ingest(fields)
+        return self._ingest(type="knowledge", appKnowledge=json.dumps(list(items)))
 
     def add_text(
         self,
@@ -243,14 +254,14 @@ class HydraDBClient:
             item["metadata"] = metadata
         if additional_metadata:
             item["additional_metadata"] = additional_metadata
-        filename = f"{_safe_filename(title or 'note')}.txt"
-        files: list[tuple[str, Any]] = [(k, (None, v)) for k, v in self._scope().items()]
-        files += [
-            ("type", (None, "knowledge")),
-            ("documents", (filename, text.encode("utf-8"), "text/plain")),
-            ("document_metadata", (None, json.dumps([item]))),
-        ]
-        return self._ingest(files)
+        document = {
+            "filename": f"{_safe_filename(title or 'note')}.txt",
+            "contentType": "text/plain",
+            "data": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+        }
+        return self._ingest(
+            type="knowledge", documents=[document], documentMetadata=json.dumps([item])
+        )
 
     def add_memories(self, items: Iterable[dict[str, Any]]) -> dict[str, Any]:
         """Ingest memory items (``memories``, ``type=memory``) in one request.
@@ -258,10 +269,7 @@ class HydraDBClient:
         Each item takes ``id``, ``title``, ``text`` or ``user_assistant_pairs``,
         ``infer``, ``user_name``, ``metadata`` and ``additional_metadata``.
         """
-        fields = {k: (None, v) for k, v in self._scope().items()}
-        fields["type"] = (None, "memory")
-        fields["memories"] = (None, json.dumps(list(items)))
-        return self._ingest(fields)
+        return self._ingest(type="memory", memories=json.dumps(list(items)))
 
     def add_memory(
         self,
@@ -320,16 +328,15 @@ class HydraDBClient:
         rows: list[dict[str, Any]] = []
         page = 1
         while True:
-            body: dict[str, Any] = {
-                **self._scope(),
+            request: dict[str, Any] = {
                 "type": kind,
                 "page": page,
-                "page_size": _PAGE_SIZE,
-                "include_fields": ["additional_metadata"],
+                "pageSize": _PAGE_SIZE,
+                "includeFields": ["additional_metadata"],
             }
             if filters:
-                body["filters"] = filters
-            data = self._request("POST", "/context/list", json=body)
+                request["filters"] = _list_filters(filters)
+            data = self._call("list", **request)
             # Knowledge rows come back in "sources", memory rows in "user_memories".
             keys = [k for k in ("sources", "user_memories", "memories") if k in data]
             if not keys:
@@ -358,14 +365,21 @@ class HydraDBClient:
             return {"deleted_count": 0, "results": []}
         out: dict[str, Any] = {"deleted_count": 0, "results": []}
         for start in range(0, len(ids), _PAGE_SIZE):
-            data = self._request(
-                "DELETE",
-                "/context",
-                json={**self._scope(), "ids": ids[start : start + _PAGE_SIZE], "type": kind},
-            )
+            data = self._call("delete", ids=ids[start : start + _PAGE_SIZE], type=kind)
             out["deleted_count"] += int(data.get("deleted_count") or 0)
             out["results"] += data.get("results") or []
         return out
+
+
+# /context/list filter keys (wire name -> SDK name). The values are sent as-is.
+_LIST_FILTER_KEYS = {"additional_metadata": "additionalMetadata", "metadata": "metadata"}
+
+
+def _list_filters(filters: dict[str, Any]) -> dict[str, Any]:
+    unknown = sorted(set(filters) - set(_LIST_FILTER_KEYS))
+    if unknown:
+        raise ValueError(f"unsupported list filter keys: {unknown}")
+    return {_LIST_FILTER_KEYS[k]: v for k, v in filters.items()}
 
 
 def _safe_filename(title: str) -> str:

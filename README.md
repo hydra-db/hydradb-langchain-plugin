@@ -9,6 +9,16 @@ agents persistent memory and retrieval powered by [HydraDB](https://hydradb.com)
 pip install langchain-hydradb
 ```
 
+Install Node.js 22 or later, then install the pinned TypeScript SDK once per user.
+The three Python integrations can share this SDK install:
+
+```bash
+npm install --prefix "$HOME/.hydradb/python-plugins" --save-exact @hydradb/sdk@2.1.8
+```
+
+Version 2.1.8 keeps support for the split-layout `app_knowledge` ingest field.
+The Python client uses Node to run the SDK; it does not download dependencies at runtime.
+
 ## Prerequisites
 
 - Python >= 3.9
@@ -103,7 +113,7 @@ chain_with_memory = RunnableWithMessageHistory(
 
 | Class | Role |
 |---|---|
-| `HydraDBClient` | Thin HTTP client for the public v2 API: `POST /query`, `POST /context/ingest`, `POST /context/list`, `DELETE /context` |
+| `HydraDBClient` | Python adapter for query, ingest, list, and delete via the HydraDB TypeScript SDK |
 | `HydraDBRetriever` | `BaseRetriever` over knowledge, memory, or both |
 | `HydraDBChatMessageHistory` | `BaseChatMessageHistory` scoped to `session_id`, stored as memories |
 
@@ -126,21 +136,22 @@ chain_with_memory = RunnableWithMessageHistory(
   stores, API `type="all"`).
 - Each document's `metadata["source"]` is `"knowledge"` or `"memory"`, and
   `metadata["score"]` is the relevance score when the API returns one.
-- `metadata_filters` is passed to `/query` as is.
+- `metadata_filters` is passed to the query as is.
 
 ## Notes
 
 - Recall returns the stored text only. When HydraDB adds graph context to a
   chunk, the text ends with `Extra context: ...`.
-- All request failures raise `HydraDBError`: network errors, HTTP errors and API
-  error envelopes. The client does not retry. Retry on `HydraDBError` in your
+- All request failures raise `HydraDBError`: SDK and network errors, HTTP errors and
+  API error envelopes. The client does not retry. Retry on `HydraDBError` in your
   code if you need it.
 - An ingest that HydraDB accepts but where it rejects one or more items raises
   `HydraDBIngestError` (a `HydraDBError`). The other items are queued, so do not
   resend the whole batch (for example a chat history `add_messages` call): that
   stores the queued messages twice. `err.ack["results"]` has one entry per item,
   in request order, and `err.failed_ids` lists the rejected ids.
-- The client depends only on `requests`; no HydraDB SDK is required.
+- The client runs the HydraDB TypeScript SDK with Node.js (see Install). It no
+  longer takes a `requests.Session`; `base_url` and `timeout` still work.
 
 ## Changes in 0.2.0
 
@@ -153,8 +164,12 @@ chain_with_memory = RunnableWithMessageHistory(
 - A relevance score of `0.0` is kept
   ([issue 1](https://github.com/hydra-db/hydradb-langchain-plugin/issues/1)).
 - Requests use `database`/`collection`; network errors raise `HydraDBError`.
+- Calls go through the HydraDB TypeScript SDK. Install Node.js 22 or later and
+  `@hydradb/sdk@2.1.8` first (see Install).
 
 ## Test
+
+Install the SDK as described above before running the loopback tests.
 
 ```bash
 pip install -e ".[test]"

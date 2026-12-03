@@ -59,6 +59,14 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # The client runs @hydradb/sdk with Node.js (see README, Install).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the HydraDB TypeScript SDK
+        run: npm install --prefix "$HOME/.hydradb/python-plugins" --save-exact @hydradb/sdk@2.1.8
+
       - name: Run tests
         run: |
           python -m pip install --upgrade pip
