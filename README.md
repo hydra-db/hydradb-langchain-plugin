@@ -5,9 +5,19 @@ agents persistent memory and retrieval powered by [HydraDB](https://hydradb.com)
 
 ## Install
 
+> **Release status.** This README is for version 0.2.0. Version 0.2.0 is not
+> on PyPI yet. `pip install langchain-hydradb` installs 0.1.0, which takes
+> `tenant_id` and `sub_tenant_id` and does not accept `database`. With 0.1.0,
+> the quick start below fails with `TypeError: HydraDBClient.__init__() got an
+> unexpected keyword argument 'database'`. Until 0.2.0 is on PyPI, install from
+> GitHub:
+
 ```bash
-pip install langchain-hydradb
+pip install "langchain-hydradb @ git+https://github.com/hydra-db/hydradb-langchain-plugin.git@main"
 ```
+
+When 0.2.0 is on PyPI, `pip install "langchain-hydradb>=0.2.0"` replaces the
+GitHub install.
 
 Install Node.js 22 or later, then install the pinned TypeScript SDK once per user.
 The three Python integrations can share this SDK install:
@@ -153,7 +163,7 @@ chain_with_memory = RunnableWithMessageHistory(
 - The client runs the HydraDB TypeScript SDK with Node.js (see Install). It no
   longer takes a `requests.Session`; `base_url` and `timeout` still work.
 
-## Changes in 0.2.0
+## Changes in 0.2.0 (not on PyPI yet)
 
 - Chat history is scoped to `session_id` (it was not; see
   [issue 2](https://github.com/hydra-db/hydradb-langchain-plugin/issues/2)).
