@@ -8,7 +8,9 @@ from langchain_hydradb import HydraDBClient, HydraDBError, HydraDBRetriever
 
 
 def _client(httpserver):
-    return HydraDBClient(api_key="test-key", tenant_id="test_beam", sub_tenant_id="team", base_url=httpserver.url_for(""))
+    return HydraDBClient(
+        api_key="test-key", tenant_id="test_beam", sub_tenant_id="team", base_url=httpserver.url_for("")
+    )
 
 
 def test_query_builds_body_and_normalises_chunks(httpserver):
@@ -38,8 +40,9 @@ def test_query_builds_body_and_normalises_chunks(httpserver):
     assert chunks[0].source_title == "CLAUDE.md"
 
     sent = json.loads(httpserver.log[0][0].get_data())
-    assert sent["tenant_id"] == "test_beam"
-    assert sent["sub_tenant_id"] == "team"
+    assert sent["database"] == "test_beam"
+    assert sent["collection"] == "team"
+    assert "tenant_id" not in sent and "sub_tenant_id" not in sent
     assert sent["type"] == "memory"
     assert sent["max_results"] == 3
 
@@ -74,48 +77,55 @@ def test_query_passes_through_non_json_content(httpserver):
     assert _client(httpserver).query("q")[0].text == '{"content": not json'
 
 
-def test_retriever_returns_documents_for_both_kinds(httpserver):
-    for kind in ("memory", "knowledge"):
-        httpserver.expect_ordered_request(
-            "/query",
-            method="POST",
-            json={
-                "tenant_id": "test_beam",
-                "sub_tenant_id": "team",
-                "query": "q",
-                "type": kind,
-                "mode": "fast",
-                "max_results": 2,
-                "alpha": 0.8,
-                "recency_bias": 0.0,
-                "graph_context": True,
+def test_retriever_both_sends_one_query_over_all_stores(httpserver):
+    httpserver.expect_request("/query", method="POST").respond_with_json(
+        {
+            "success": True,
+            "data": {
+                "chunks": [
+                    {"chunk_content": "m", "chunk_uuid": "i", "source_type": "memory"},
+                    {"chunk_content": "k", "chunk_uuid": "j", "source_type": "document"},
+                ]
             },
-        ).respond_with_json(
-            {
-                "success": True,
-                "data": {"chunks": [{"chunk_content": "x", "chunk_uuid": "i"}]},
-                "error": None,
-            },
-            status=200,
-        )
+            "error": None,
+        },
+        status=200,
+    )
     retriever = HydraDBRetriever(client=_client(httpserver), kind="both", max_results=2)
     docs = retriever.invoke("q")
-    assert len(docs) == 2
-    assert {d.metadata["source"] for d in docs} == {"memory", "knowledge"}
+    assert len(httpserver.log) == 1
+    assert json.loads(httpserver.log[0][0].get_data())["type"] == "all"
+    assert [d.metadata["source"] for d in docs] == ["memory", "knowledge"]
 
 
-def test_add_text_posts_app_knowledge_to_context_ingest(httpserver):
+def test_add_text_uploads_a_text_document(httpserver):
     httpserver.expect_request("/context/ingest", method="POST").respond_with_json(
         {"success": True, "data": {"success_count": 1}, "error": None},
         status=200,
     )
-    out = _client(httpserver).add_text("remember pnpm", infer=False, title="pref")
+    out = _client(httpserver).add_text("remember pnpm", title="pref", source_id="src-1")
     assert out == {"success_count": 1}
-    body = httpserver.log[0][0].get_data()
-    assert b"app_knowledge" in body
-    assert b"memories" not in body
-    assert b'name="database"' in body and b"test_beam" in body
-    assert b'name="collection"' in body and b"team" in body
+    request = httpserver.log[0][0]
+    assert request.form["database"] == "test_beam"
+    assert request.form["collection"] == "team"
+    assert request.form["type"] == "knowledge"
+    assert json.loads(request.form["document_metadata"]) == [{"id": "src-1"}]
+    assert "app_knowledge" not in request.form
+    upload = request.files["documents"]
+    assert upload.filename == "pref.txt"
+    assert upload.read() == b"remember pnpm"
+
+
+def test_add_conversation_writes_a_memory_pair(httpserver):
+    httpserver.expect_request("/context/ingest", method="POST").respond_with_json(
+        {"success": True, "data": {"success_count": 1}, "error": None}
+    )
+    _client(httpserver).add_conversation("hi", "hello", infer=False)
+    form = httpserver.log[0][0].form
+    assert form["type"] == "memory"
+    [item] = json.loads(form["memories"])
+    assert item["user_assistant_pairs"] == [{"user": "hi", "assistant": "hello"}]
+    assert item["infer"] is False
 
 
 def test_delete_uses_delete_context_with_body(httpserver):
@@ -124,11 +134,11 @@ def test_delete_uses_delete_context_with_body(httpserver):
         status=200,
     )
     out = _client(httpserver).delete(["src-1"], kind="knowledge")
-    assert out == {"deleted_count": 1}
+    assert out["deleted_count"] == 1
     sent = json.loads(httpserver.log[0][0].get_data())
     assert sent["ids"] == ["src-1"]
-    assert sent["tenant_id"] == "test_beam"
-    assert sent["sub_tenant_id"] == "team"
+    assert sent["database"] == "test_beam"
+    assert sent["collection"] == "team"
     assert sent["type"] == "knowledge"
 
 
@@ -152,3 +162,21 @@ def test_incompatible_sdk_version_reports_install_command(monkeypatch, tmp_path)
     (sdk / "package.json").write_text('{"version":"2.1.9"}', encoding="utf-8")
     with pytest.raises(HydraDBError, match=r"npm install .* @hydradb/sdk@2\.1\.8"):
         HydraDBClient(api_key="test-key", tenant_id="test_beam")
+
+
+def test_database_and_collection_names():
+    c = HydraDBClient(api_key="k", database="db1", collection="team")
+    assert (c.database, c.collection, c.tenant_id, c.sub_tenant_id) == ("db1", "team", "db1", "team")
+    assert c._scope() == {"database": "db1", "collection": "team"}
+    with pytest.raises(ValueError):
+        HydraDBClient(api_key="k", tenant_id="a", database="b")
+    with pytest.raises(ValueError):
+        HydraDBClient(api_key="k")
+
+
+def test_version_comes_from_package_metadata():
+    from importlib.metadata import version
+
+    import langchain_hydradb
+
+    assert langchain_hydradb.__version__ == version("langchain-hydradb")

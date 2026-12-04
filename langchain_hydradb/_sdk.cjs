@@ -14,8 +14,20 @@ async function main() {
         codec = serialization.HandlerEnvelopeSearchV2RetrievalResult;
         break;
       case "ingest":
+        // Documents arrive as base64 text; the SDK uploads them as files.
+        if (Array.isArray(request.documents)) {
+          request.documents = request.documents.map((doc) => ({
+            data: Buffer.from(doc.data, "base64"),
+            filename: doc.filename,
+            contentType: doc.contentType,
+          }));
+        }
         response = await client.context.ingest(request);
         codec = serialization.HandlerEnvelopeIngestionV2IngestResponse;
+        break;
+      case "list":
+        response = await client.context.list(request);
+        codec = serialization.HandlerEnvelopeListV2ListResponse;
         break;
       case "delete":
         response = await client.context.delete(request);
