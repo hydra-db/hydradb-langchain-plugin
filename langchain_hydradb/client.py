@@ -22,11 +22,20 @@ import subprocess
 import uuid
 import warnings
 from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Iterable
 
 DEFAULT_BASE_URL = "https://api.hydradb.com"
 _SDK_VERSION = "2.1.8"
+
+try:
+    __version__ = version("langchain-hydradb")
+except PackageNotFoundError:  # running from a source tree that is not installed
+    __version__ = "0.0.0"
+
+# Every request names this plugin, so the API counts it as plugin traffic and not as the SDK's.
+_CLIENT_HEADERS = {"X-HydraDB-Client": f"hydradb-langchain-plugin/{__version__}"}
 
 # Page size for POST /context/list and batch size for DELETE /context.
 _PAGE_SIZE = 100
@@ -136,6 +145,7 @@ class HydraDBClient:
             "token": self.api_key,
             "baseUrl": self.base_url,
             "timeoutInSeconds": self.timeout,
+            "headers": _CLIENT_HEADERS,
             "request": {**self._scope(), **request},
         }
         try:
