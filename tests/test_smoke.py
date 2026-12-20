@@ -180,3 +180,19 @@ def test_version_comes_from_package_metadata():
     import langchain_hydradb
 
     assert langchain_hydradb.__version__ == version("langchain-hydradb")
+
+
+def test_every_request_names_the_plugin_and_its_version(httpserver):
+    from importlib.metadata import version
+
+    httpserver.expect_request("/query", method="POST").respond_with_json(
+        {"success": True, "data": {"chunks": []}, "error": None}
+    )
+    httpserver.expect_request("/context/ingest", method="POST").respond_with_json(
+        {"success": True, "data": {"success_count": 1}, "error": None}
+    )
+    client = _client(httpserver)
+    client.query("q")
+    client.add_text("remember pnpm", title="pref")
+    expected = f"hydradb-langchain-plugin/{version('langchain-hydradb')}"
+    assert [request.headers.get("X-HydraDB-Client") for request, _ in httpserver.log] == [expected, expected]
