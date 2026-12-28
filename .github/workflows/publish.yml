@@ -65,7 +65,7 @@ jobs:
           node-version: "22"
 
       - name: Install the HydraDB TypeScript SDK
-        run: npm install --prefix "$HOME/.hydradb/python-plugins" --save-exact @hydradb/sdk@2.1.8
+        run: npm install --prefix "$HOME/.hydradb/python-plugins" --save-exact @hydradb/sdk@2.1.11
 
       - name: Run tests
         run: |

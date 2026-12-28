@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 DEFAULT_BASE_URL = "https://api.hydradb.com"
-_SDK_VERSION = "2.1.8"
+_SDK_VERSION = "2.1.11"  # the version the install command names
 
 try:
     __version__ = version("langchain-hydradb")
@@ -39,6 +39,15 @@ _CLIENT_HEADERS = {"X-HydraDB-Client": f"hydradb-langchain-plugin/{__version__}"
 
 # Page size for POST /context/list and batch size for DELETE /context.
 _PAGE_SIZE = 100
+
+
+def _sdk_supported(sdk_version: Any) -> bool:
+    """True for 2.1.8, and for 2.1.11 or a later 2.x.
+
+    2.1.9 is refused: it drops the app_knowledge field of an ingest without an error.
+    """
+    match = re.fullmatch(r"2\.(\d+)\.(\d+)", str(sdk_version))
+    return sdk_version == "2.1.8" or (match is not None and (int(match[1]), int(match[2])) >= (1, 11))
 
 
 class HydraDBError(RuntimeError):
@@ -76,7 +85,7 @@ class HydraChunk:
 class HydraDBClient:
     """Synchronous Python client backed by the HydraDB TypeScript SDK.
 
-    Needs Node.js 22 or later and ``@hydradb/sdk@2.1.8`` installed in
+    Needs Node.js 22 or later and ``@hydradb/sdk`` 2.1.11 or a later 2.x in
     ``~/.hydradb/python-plugins`` (see the README).
 
     ``database`` (formerly ``tenant_id``) is the hard isolation boundary.
@@ -118,7 +127,7 @@ class HydraDBClient:
             version = json.loads((self._sdk / "package.json").read_text(encoding="utf-8"))["version"]
         except (OSError, ValueError, KeyError, TypeError):
             version = None
-        if version != _SDK_VERSION:
+        if not _sdk_supported(version):
             raise HydraDBError(
                 'Install the HydraDB TypeScript SDK with '
                 f'npm install --prefix "$HOME/.hydradb/python-plugins" --save-exact @hydradb/sdk@{_SDK_VERSION}'
